@@ -1,113 +1,237 @@
 import { useEffect, useMemo, useState } from "react";
+import { supabase } from "../lib/supabaseClient";
 import { useSession } from "../hooks/useSession";
-import { ensureProfile, getMyPair, listQuestions, addQuestion, upsertAnswer, getAnswers } from "../lib/db";
-import { cyrb53 } from "../lib/hash";
+
+// Hilfsfunktion: Tag-im-Jahr (0..365)
+function dayOfYear(d = new Date()) {
+  const start = new Date(d.getFullYear(), 0, 0);
+  return Math.floor((+d - +start) / (1000 * 60 * 60 * 24));
+}
+
+type Q = { id: number; text: string };
+type A = { author_id: string; content: string; created_at: string };
 
 export default function Today() {
-  const { user, loading } = useSession();
-  const [pair, setPair] = useState<{id:string; code:string} | null>(null);
-  const [questions, setQuestions] = useState<any[]>([]);
-  const [todayIdx, setTodayIdx] = useState<number | null>(null);
-  const [newQ, setNewQ] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [answers, setAnswers] = useState<any[]>([]);
-  const [msg, setMsg] = useState<string | null>(null);
+  const { user } = useSession();
+  const [question, setQuestion] = useState<Q | null>(null);
+  const [pairId, setPairId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
 
+  const [myAnswer, setMyAnswer] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [answers, setAnswers] = useState<A[]>([]);
+
+  const today = useMemo(() => dayOfYear(new Date()), []);
+
+  // 1) Frage des Tages laden (aus question_bank)
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadQuestion() {
+      setLoading(true);
+      setErr(null);
+      try {
+        const { data, error } = await supabase
+          .from("question_bank")
+          .select("id,text");
+
+        if (error) throw error;
+        if (!data || data.length === 0) {
+          throw new Error("Keine Fragen in question_bank gefunden.");
+        }
+
+        const idx = today % data.length;
+        const q = data[idx] as Q;
+        if (!cancelled) setQuestion(q);
+      } catch (e: any) {
+        if (!cancelled) setErr(e.message ?? "Fehler beim Laden der Frage.");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    loadQuestion();
+    return () => {
+      cancelled = true;
+    };
+  }, [today]);
+
+  // 2) pair_id des aktuellen Users laden (aus profiles)
   useEffect(() => {
     if (!user) return;
-    ensureProfile(user.email!, user.id).catch(console.error);
-    getMyPair().then(setPair);
+    let cancelled = false;
+
+    async function loadPair() {
+      try {
+        const { data, error } = await supabase
+          .from("profiles")
+          // Achtung: In deinem Schema heißt der Primärschlüssel der profiles-Tabelle id = auth.uid()
+          .select("pair_id")
+          .eq("id", user.id)
+          .single();
+
+        if (error) throw error;
+        if (!cancelled) setPairId(data?.pair_id ?? null);
+      } catch (e: any) {
+        if (!cancelled) setErr("Konnte pair_id nicht laden. Bitte /pair verbinden.");
+      }
+    }
+
+    loadPair();
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
+  // 3) Antworten für diese Frage laden
   useEffect(() => {
-    if (!pair || !user) return;
-    listQuestions(pair.id).then((qs) => {
-      setQuestions(qs);
-      if (qs.length > 0) {
-        const key = new Date().toISOString().slice(0,10) + "|" + pair.code;
-        setTodayIdx(cyrb53(key) % qs.length);
-      } else {
-        setTodayIdx(null);
+    if (!pairId || !question) return;
+
+    let cancelled = false;
+
+    async function loadAnswers() {
+      const { data, error } = await supabase
+        .from("answers")
+        .select("author_id, content, created_at")
+        .eq("pair_id", pairId)
+        .eq("question_id", question.id)
+        .order("created_at", { ascending: true });
+
+      if (!cancelled) {
+        if (error) {
+          setErr("Konnte Antworten nicht laden (RLS/Policy?).");
+        } else {
+          setAnswers((data ?? []) as A[]);
+        }
       }
-    });
-  }, [pair, user]);
+    }
 
-  const todayQ = useMemo(() => (todayIdx != null ? questions[todayIdx] : null), [todayIdx, questions]);
+    loadAnswers();
+    return () => {
+      cancelled = true;
+    };
+  }, [pairId, question]);
 
-  useEffect(() => {
-    if (!pair || !todayQ) return;
-    getAnswers(pair.id, todayQ.id).then(setAnswers);
-  }, [pair, todayQ]);
+  async function handleSave() {
+    if (!user) return;
+    if (!pairId) {
+      setErr("Kein Paar verbunden. Bitte auf /pair verbinden.");
+      return;
+    }
+    if (!question) return;
+    if (!myAnswer.trim()) return;
 
-  if (loading) return <div style={{ padding: 24 }}>Lade…</div>;
-  if (!pair) return <div style={{ padding: 24 }}>Kein Paar verbunden. <a href="/pair">Hier verbinden</a>.</div>;
+    setSaving(true);
+    setErr(null);
+    try {
+      const { error } = await supabase.from("answers").insert([
+        {
+          pair_id: pairId,
+          author_id: user.id,
+          question_id: question.id,
+          content: myAnswer.trim(),
+        },
+      ]);
 
-  async function handleAddQuestion() {
-    if (!user || !pair || !newQ.trim()) return;
-    await addQuestion(pair.id, newQ.trim(), user.id);
-    setNewQ("");
-    const qs = await listQuestions(pair.id);
-    setQuestions(qs);
-    const key = new Date().toISOString().slice(0,10) + "|" + pair.code;
-    setTodayIdx(cyrb53(key) % qs.length);
-  }
+      if (error) throw error;
 
-  async function submitAnswer() {
-    if (!user || !pair || !todayQ || !answer.trim()) return;
-    await upsertAnswer(pair.id, todayQ.id, user.id, answer.trim());
-    setMsg("Antwort gespeichert! ❤️");
-    setAnswer("");
-    const a = await getAnswers(pair.id, todayQ.id);
-    setAnswers(a);
-    setTimeout(() => setMsg(null), 2000);
+      setMyAnswer("");
+      // Antworten neu laden
+      const { data } = await supabase
+        .from("answers")
+        .select("author_id, content, created_at")
+        .eq("pair_id", pairId)
+        .eq("question_id", question.id)
+        .order("created_at", { ascending: true });
+      setAnswers((data ?? []) as A[]);
+    } catch (e: any) {
+      setErr(e.message ?? "Speichern fehlgeschlagen.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
-    <div style={{ maxWidth: 720, margin: "32px auto", lineHeight: 1.6 }}>
+    <div style={{ padding: 24, fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif" }}>
       <h1>Frage des Tages</h1>
 
-      {todayQ ? (
-        <>
-          <p style={{ fontSize: 20, margin: "12px 0" }}>🗓️ {todayQ.text}</p>
+      {loading && <p>Frage wird geladen…</p>}
+      {err && <p style={{ color: "crimson" }}>{err}</p>}
 
+      {!loading && !question && !err && <p>Keine Frage gefunden.</p>}
+
+      {question && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: "12px 16px",
+            background: "#f6f7f9",
+            borderRadius: 10,
+            maxWidth: 640,
+          }}
+        >
+          <p style={{ fontSize: 18, lineHeight: 1.5, margin: 0 }}>{question.text}</p>
+        </div>
+      )}
+
+      {/* Hinweis, falls kein Paar verbunden ist */}
+      {!pairId && (
+        <p style={{ marginTop: 16 }}>
+          Du bist noch mit keinem Paar verbunden. Gehe zu <a href="/pair">/pair</a> und verbinde euch.
+        </p>
+      )}
+
+      {/* Antwortfeld */}
+      {question && pairId && user && (
+        <div style={{ marginTop: 20, maxWidth: 640 }}>
           <textarea
+            value={myAnswer}
+            onChange={(e) => setMyAnswer(e.target.value)}
             placeholder="Deine Antwort…"
-            value={answer}
-            onChange={(e) => setAnswer(e.target.value)}
             rows={4}
-            style={{ width: "100%", padding: 8, borderRadius: 8, border: "1px solid #ccc" }}
+            style={{
+              width: "100%",
+              padding: 12,
+              border: "1px solid #ccc",
+              borderRadius: 8,
+              resize: "vertical",
+            }}
           />
-          <button onClick={submitAnswer} style={{ marginTop: 8, padding: "8px 12px" }}>
-            Antwort speichern
-          </button>
-          {msg && <div style={{ marginTop: 8 }}>{msg}</div>}
-
-          <div style={{ marginTop: 24 }}>
-            <h3>Antworten heute</h3>
-            {answers.length === 0 ? (
-              <div>Noch keine Antworten.</div>
-            ) : (
-              answers.map((a, i) => (
-                <div key={i} style={{ padding: 8, borderBottom: "1px solid #eee" }}>
-                  <div style={{ opacity: 0.7, fontSize: 12 }}>{new Date(a.created_at).toLocaleTimeString()}</div>
-                  <div>{a.content}</div>
-                </div>
-              ))
-            )}
+          <div style={{ marginTop: 8 }}>
+            <button
+              onClick={handleSave}
+              disabled={saving || !myAnswer.trim()}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 8,
+                border: "none",
+                background: saving ? "#9aa" : "#111827",
+                color: "white",
+                cursor: saving ? "default" : "pointer",
+              }}
+            >
+              {saving ? "Speichern…" : "Antwort speichern"}
+            </button>
           </div>
-        </>
-      ) : (
-        <div>
-          <p>Für euer Paar gibt es noch keine Fragen. Lege die erste an:</p>
-          <input
-            placeholder="Neue Frage eingeben…"
-            value={newQ}
-            onChange={(e) => setNewQ(e.target.value)}
-            style={{ width: "100%", padding: 8, border: "1px solid #ccc", borderRadius: 8 }}
-          />
-          <button onClick={handleAddQuestion} style={{ marginTop: 8, padding: "8px 12px" }}>
-            Frage hinzufügen
-          </button>
+        </div>
+      )}
+
+      {/* Antwortenliste */}
+      {answers.length > 0 && (
+        <div style={{ marginTop: 24, maxWidth: 640 }}>
+          <h3 style={{ marginBottom: 8 }}>Eure Antworten</h3>
+          <ul style={{ paddingLeft: 18, margin: 0 }}>
+            {answers.map((a, i) => (
+              <li key={i} style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 14, color: "#555" }}>
+                  {a.author_id === user?.id ? "Du" : "Partner/in"} ·{" "}
+                  {new Date(a.created_at).toLocaleString()}
+                </div>
+                <div style={{ whiteSpace: "pre-wrap" }}>{a.content}</div>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </div>
